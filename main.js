@@ -313,7 +313,7 @@ function computeGeodesicPath() {
   // ---- Построение траектории слоя ----
   pathPoints = [];
   theta = 0;
-  takt = 30;
+  takt = 15;
   for (let i = 0; i < T; i++) {
     windTakt(dPhiPole, dPhiTape);
   }
