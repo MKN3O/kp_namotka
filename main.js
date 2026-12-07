@@ -1,24 +1,17 @@
-// main.js (вариант 2 – каретка вдоль Z, лента с чёрными кромками,
-// исправленная пауза, счётчик слоёв, выбор проекции, управление памятью)
+// main.js – геодезическая намотка ленты: каретка вдоль Z, лента с чёрными
+// кромками, пауза, выбор проекции
 "use strict";
 
 // ==================== ГЛОБАЛЬНЫЕ ПЕРЕМЕННЫЕ ====================
 let canvas, gl, program;
 let u_mvpMatrix, u_color;
-let u_depthOffset;
 
 // Геометрия оправки
 let mandrelVertices, mandrelIndices;
 let pathPoints = [];
-let totalTheta = 0;
-let beta0 = 0;
 
-// Накопленные подслои текущего слоя (каждый подслой – массив точек одного прохода)
-let currentLayerSubLayers = [];
-// Текущий проход
+// Точки ленты, уложенной с начала текущего цикла
 let currentPassPoints = [];
-// Массив завершённых слоёв (каждый элемент – массив подслоёв)
-let completedLayers = [];
 
 // Буферы
 let mandrelVAO, mandrelVBO, mandrelIBO;
@@ -38,20 +31,13 @@ const params = {
   tapeWidth: 0.15,
   speed: 0.5,
   pause: true,
-  maxLayers: 2,   // максимальное количество отображаемых слоёв
 };
 
 // Анимация
 let animationTime = 0;          // накопленное время анимации (сек), растёт только без паузы
 let lastFrameTime = performance.now();
-let omega = 0;
 let lastCarriageIdx = 0;
-let currentDirection = 'forward';
-let activePhaseOffset = 0;
-let phiL = 0;
 let numPoints = 0;
-let layerCount = 0;
-let lastSavedLayerPhase = 0;    // фазовый сдвиг, при котором был сохранён последний слой
 
 // Камера
 let cameraAzimuth = 0.7;
@@ -104,7 +90,6 @@ async function initWebGL() {
   gl.useProgram(program);
   u_mvpMatrix = gl.getUniformLocation(program, 'u_mvpMatrix');
   u_color = gl.getUniformLocation(program, 'u_Color');
-  u_depthOffset = gl.getUniformLocation(program, 'depthOffset');
 
   gl.enable(gl.DEPTH_TEST);
   gl.clearColor(0.95, 0.95, 0.95, 1.0);
@@ -198,24 +183,12 @@ function computeGeodesicPath() {
         const r = Math.sqrt(r2);
         const rp = -(z - zc) / r;
         const denom = Math.sqrt(1 - c * c / (r * r));
-        if (back) {
-          if (denom < 1e-6 || isNaN(denom)) {z -= dzPart; continue;}
-        }
-        else {
-          if (denom < 1e-6 || isNaN(denom)) {z += dzPart; continue;}
-        }
-        const sqrt1rp2 = Math.sqrt(1 + rp * rp);
-        const dthetadz = (c / (r * r)) * sqrt1rp2 / denom;
-        dtheta = dthetadz * dzPart;
-        theta += dtheta;
-        if (back) {
-          pathPoints.push({ theta, z, r, takt });
-          z -= dzPart;
-        }
-        else {
-          pathPoints.push({ theta, z, r, takt });
-          z += dzPart;
-        }
+        const zStep = back ? -dzPart : dzPart;
+        if (denom < 1e-6 || isNaN(denom)) { z += zStep; continue; }
+        const dthetadz = (c / (r * r)) * Math.sqrt(1 + rp * rp) / denom;
+        theta += dthetadz * dzPart;
+        pathPoints.push({ theta, z, r, takt });
+        z += zStep;
     }
   }
   // Доворот оправки на полюсе: каретка стоит, оправка поворачивается на dPhi,
@@ -276,9 +249,8 @@ function computeGeodesicPath() {
   let takt = 30;
 
   let theta = 0;
-  let dtheta = 0;
   let back = false;
-  beta0 = Math.asin(c / R);
+  const beta0 = Math.asin(c / R);
   const dthetadzCyl = Math.tan(beta0) / R;
 
   // ---- Расчёт параметров намотки по методичке Ивченко ----
@@ -345,9 +317,7 @@ function computeGeodesicPath() {
   for (let i = 0; i < T; i++) {
     windTakt(dPhiPole, dPhiTape);
   }
-  totalTheta = theta;
   numPoints = pathPoints.length;
-  phiL = dPhiTape;
 
   console.log(
     `φ_ТР = ${(phiTR * 180 / Math.PI).toFixed(2)}°, φ_Р = ${(phiP * 180 / Math.PI).toFixed(2)}°, ` +
@@ -384,34 +354,14 @@ function findPathPosition(targetTheta) {
 }
 
 function normalFromWorld(x, y, z) {  // нормаль к оправке
-  const R = params.R;
-  const L = params.L;
-  if (z <= -L/2) {
-    const zc = -L/2;
-    const len = Math.sqrt(x*x + y*y + (z - zc)*(z - zc));
-    return [x/len, y/len, (z - zc)/len];
-  } else if (z >= L/2) {
-    const zc = L/2;
-    const len = Math.sqrt(x*x + y*y + (z - zc)*(z - zc));
-    return [x/len, y/len, (z - zc)/len];
-  } else {
-    const r = Math.sqrt(x*x + y*y);
-    return [x/r, y/r, 0];
+  const halfL = params.L / 2;
+  if (Math.abs(z) >= halfL) {  // днище: нормаль от центра сферы
+    const dz = z - Math.sign(z) * halfL;
+    const len = Math.sqrt(x*x + y*y + dz*dz);
+    return [x/len, y/len, dz/len];
   }
-}
-
-// Объединяет завершённые слои и текущий слой в единый массив точек
-function getAllPoints() {
-  let all = [];
-  for (let layer of completedLayers) {
-    for (let subLayer of layer) {
-      all = all.concat(subLayer);
-    }
-  }
-  for (let subLayer of currentLayerSubLayers) {
-    all = all.concat(subLayer);
-  }
-  return all.concat(currentPassPoints);
+  const r = Math.sqrt(x*x + y*y);
+  return [x/r, y/r, 0];
 }
 
 function updateTapeAndEdges(points) {
@@ -466,13 +416,12 @@ function updateTapeAndEdges(points) {
       rightLine.push(P[0], P[1], P[2], offset);
       continue;
     }
-    const bnx = bx, bny = by, bnz = bz;
-    const leftX = P[0] - halfW * bnx;
-    const leftY = P[1] - halfW * bny;
-    const leftZ = P[2] - halfW * bnz;
-    const rightX = P[0] + halfW * bnx;
-    const rightY = P[1] + halfW * bny;
-    const rightZ = P[2] + halfW * bnz;
+    const leftX = P[0] - halfW * bx;
+    const leftY = P[1] - halfW * by;
+    const leftZ = P[2] - halfW * bz;
+    const rightX = P[0] + halfW * bx;
+    const rightY = P[1] + halfW * by;
+    const rightZ = P[2] + halfW * bz;
     // Порядок в полосе: правая, затем левая вершина. Тогда треугольник
     // (R_i, L_i, R_{i+1}) имеет нормаль (L-R)x(R_{i+1}-R) ~ -b x t = +n,
     // т.е. лицевая сторона ленты смотрит наружу от оправки
@@ -499,6 +448,8 @@ function updateTapeAndEdges(points) {
 // ==================== БУФЕРЫ ====================
 function setupMandrelBuffers() {
   if (mandrelVAO) gl.deleteVertexArray(mandrelVAO);
+  if (mandrelVBO) gl.deleteBuffer(mandrelVBO);
+  if (mandrelIBO) gl.deleteBuffer(mandrelIBO);
   mandrelVAO = gl.createVertexArray();
   gl.bindVertexArray(mandrelVAO);
 
@@ -610,22 +561,11 @@ function rebuildAll() {
   buildMandrelGeometry();
   setupMandrelBuffers();
   computeGeodesicPath();
-  currentLayerSubLayers = [];
   currentPassPoints = [];
-  completedLayers = [];
   lastCarriageIdx = 0;
-  currentDirection = 'forward';
-  activePhaseOffset = 0;
-  lastSavedLayerPhase = 0;
   animationTime = 0;
   lastFrameTime = performance.now();
   params.pause = true;
-  layerCount = 0;
-  document.getElementById('layerInfo').innerText = 'Слоёв: 0';
-  if (tapeVBO) {
-    gl.bindBuffer(gl.ARRAY_BUFFER, tapeVBO);
-    gl.bufferSubData(gl.ARRAY_BUFFER, 0, new Float32Array(MAX_TRACE_POINTS * 2 * 3));
-  }
 }
 
 function updateView(view) {
@@ -653,7 +593,7 @@ function drawScene(now) {
   }
   lastFrameTime = now;
 
-  omega = params.speed * 2.0 * Math.PI;
+  const omega = params.speed * 2.0 * Math.PI;
 
   gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
@@ -673,13 +613,12 @@ function drawScene(now) {
   // θ = θ0 + ω·tCycle. Поворот оправки на -θ_касания переводит эту точку в
   // направление на каретку (угол 0, ось +X).
   const pathReady = numPoints > 1 && omega > 0.001;
-  let cycleTime = 0, tCycle = 0, cycleIndex = 0, targetTheta = 0;
+  let targetTheta = 0;
   if (pathReady) {
     const theta0 = pathPoints[0].theta;
     const thetaSpan = pathPoints[numPoints - 1].theta - theta0;
-    cycleTime = thetaSpan / omega;
-    tCycle = animationTime % cycleTime;
-    cycleIndex = Math.floor(animationTime / cycleTime);
+    const cycleTime = thetaSpan / omega;
+    const tCycle = animationTime % cycleTime;
     targetTheta = theta0 + omega * tCycle;
   }
   const mandrelAngle = pathReady ? -targetTheta : -omega * animationTime;
@@ -688,153 +627,35 @@ function drawScene(now) {
   // отрисовка оправки 
   let mvp = glMatrix.mat4.multiply(glMatrix.mat4.create(), vpMatrix, modelMatrix);
   gl.uniformMatrix4fv(u_mvpMatrix, false, mvp);
-  gl.uniform1f(u_depthOffset, 0.0);
   gl.uniform3f(u_color, 0.75, 0.75, 0.75);
   gl.bindVertexArray(mandrelVAO);
   gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, mandrelIBO);
   gl.drawElements(gl.TRIANGLES, mandrelIndices.length, gl.UNSIGNED_SHORT, 0);
 
   if (pathReady) {
-    const T_forward = cycleTime;
-    const isForward = tCycle < T_forward;
-    const currentPhaseOffset = cycleIndex * phiL; // фазовый сдвиг для текущего слоя, увеличивается на phiL при каждом новом слое
-
-    // // Проверка завершения слоя: фазовый сдвиг достиг кратного 2π
-    // const twoPi = 2 * Math.PI;
-    // const completedLayersCount = Math.floor(currentPhaseOffset / twoPi);
-    // // Сохраняем слой, если появился новый полный слой
-    // while (completedLayersCount > lastSavedLayerPhase / twoPi) {
-    //   // Сохраняем текущий проход и слой как завершённый
-    //   if (currentPassPoints.length > 0) {
-    //     currentLayerSubLayers.push(currentPassPoints);
-    //     currentPassPoints = [];
-    //   }
-    //   if (currentLayerSubLayers.length > 0) {
-    //     completedLayers.push(currentLayerSubLayers);
-    //     currentLayerSubLayers = [];
-    //     // Удаляем старые слои, если превышен лимит
-    //     while (completedLayers.length > params.maxLayers) {
-    //       completedLayers.shift();
-    //     }
-    //   }
-    //   lastSavedLayerPhase += twoPi;
-    //   layerCount++;
-    //   document.getElementById('layerInfo').innerText = `Слоёв: ${layerCount}`;
-    // }
-    const direction = isForward ? 'forward' : 'backward';
-    const getLocalPoint = (idx) => forwardWorld(idx);
-
-    // // Обработка смены направления
-    // if (currentDirection !== direction) {
-    //   // Сохраняем текущий проход как подслой
-    //   if (currentPassPoints.length > 0) {
-    //     currentLayerSubLayers.push(currentPassPoints);
-    //     currentPassPoints = [];
-    //   }
-    //   currentDirection = direction;
-    //   activePhaseOffset = currentPhaseOffset;
-    //   lastCarriageIdx = 0;
-    // }
-
     // Положение каретки определяется углом поворота оправки, а не равномерно
     // по индексу точки (точки идут с постоянным шагом по z, а не по θ)
     const pathPos = findPathPosition(targetTheta);
     const currentIdx = pathPos.idx;
 
-    // Добавление новых точек в текущий проход
-    if (currentIdx !== lastCarriageIdx) {
-      const step = currentIdx > lastCarriageIdx ? 1 : -1;
-      for (let i = lastCarriageIdx + step; (step > 0 ? i <= currentIdx : i >= currentIdx); i += step) {
-        if (i >= 0 && i < numPoints) {
-          currentPassPoints.push(getLocalPoint(i));
-        }
-      }
-      lastCarriageIdx = currentIdx;
+    // Начался новый цикл (θ вернулась к началу траектории) – лента
+    // укладывается заново, иначе точки копились бы бесконечно
+    if (currentIdx < lastCarriageIdx) {
+      currentPassPoints = [];
+      lastCarriageIdx = -1;
     }
+    // Добавление новых точек в текущий проход
+    for (let i = lastCarriageIdx + 1; i <= currentIdx; i++) {
+      currentPassPoints.push(forwardWorld(i));
+    }
+    lastCarriageIdx = currentIdx;
 
-    // Отрисовка ленты
-    // Сначала все заливки завершённых слоёв
-    // for (let layer of completedLayers) {
-    //   for (let i = 0; i < layer.length; i++) {
-    //     let subLayer = layer[i];
-    //     if (subLayer.length >= 2) {
-    //       updateTapeAndEdges(subLayer);
-    //       gl.bindVertexArray(tapeVAO);
-    //       mvp = glMatrix.mat4.multiply(glMatrix.mat4.create(), vpMatrix, modelMatrix);
-    //       gl.uniformMatrix4fv(u_mvpMatrix, false, mvp);
-    //       gl.uniform1f(u_depthOffset, -0.001 * i);
-    //       gl.uniform3f(u_color, 0.9, 0.2, 0.1);
-    //       gl.drawArrays(gl.TRIANGLE_STRIP, 0, subLayer.length * 2);
-    //     }
-    //   }
-    // }
-    // // Затем заливки подслоёв текущего слоя
-    // for (let i = 0; i < currentLayerSubLayers.length; i++) {
-    //   let subLayer = currentLayerSubLayers[i];
-    //   if (subLayer.length >= 2) {
-    //     updateTapeAndEdges(subLayer);
-    //     gl.bindVertexArray(tapeVAO);
-    //     mvp = glMatrix.mat4.multiply(glMatrix.mat4.create(), vpMatrix, modelMatrix);
-    //     gl.uniformMatrix4fv(u_mvpMatrix, false, mvp);
-    //     gl.uniform1f(u_depthOffset, -0.001 * i);
-    //     gl.uniform3f(u_color, 0.9, 0.2, 0.1);
-    //     gl.drawArrays(gl.TRIANGLE_STRIP, 0, subLayer.length * 2);
-    //   }
-    // }
-
-    // Затем заливка текущего прохода
+    // Лента текущего прохода и её кромки
     if (currentPassPoints.length >= 2) {
       updateTapeAndEdges(currentPassPoints);
       gl.bindVertexArray(tapeVAO);
-      mvp = glMatrix.mat4.multiply(glMatrix.mat4.create(), vpMatrix, modelMatrix);
-      gl.uniformMatrix4fv(u_mvpMatrix, false, mvp);
       gl.uniform3f(u_color, 0.9, 0.2, 0.1);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, currentPassPoints.length * 2);
-    }
-
-    // Теперь рисуем все границы после заливок
-    // // Границы завершённых слоёв
-    // for (let layer of completedLayers) {
-    //   for (let i = 0; i < layer.length; i++) {
-    //     let subLayer = layer[i];
-    //     if (subLayer.length >= 2) {
-    //       updateTapeAndEdges(subLayer);
-    //       gl.uniform1f(u_depthOffset, -0.001 * i);
-    //       if (leftEdgeCount > 0) {
-    //         gl.bindVertexArray(leftEdgeVAO);
-    //         gl.uniform3f(u_color, 0.0, 0.0, 0.0);
-    //         gl.drawArrays(gl.LINE_STRIP, 0, leftEdgeCount);
-    //       }
-    //       if (rightEdgeCount > 0) {
-    //         gl.bindVertexArray(rightEdgeVAO);
-    //         gl.uniform3f(u_color, 0.0, 0.0, 0.0);
-    //         gl.drawArrays(gl.LINE_STRIP, 0, rightEdgeCount);
-    //       }
-    //     }
-    //   }
-    // }
-    // // Границы подслоёв текущего слоя
-    // for (let i = 0; i < currentLayerSubLayers.length; i++) {
-    //   let subLayer = currentLayerSubLayers[i];
-    //   if (subLayer.length >= 2) {
-    //     updateTapeAndEdges(subLayer);
-    //     gl.uniform1f(u_depthOffset, -0.001 * i);
-    //     if (leftEdgeCount > 0) {
-    //       gl.bindVertexArray(leftEdgeVAO);
-    //       gl.uniform3f(u_color, 0.0, 0.0, 0.0);
-    //       gl.drawArrays(gl.LINE_STRIP, 0, leftEdgeCount);
-    //     }
-    //     if (rightEdgeCount > 0) {
-    //       gl.bindVertexArray(rightEdgeVAO);
-    //       gl.uniform3f(u_color, 0.0, 0.0, 0.0);
-    //       gl.drawArrays(gl.LINE_STRIP, 0, rightEdgeCount);
-    //     }
-    //   }
-    // }
-  
-    // Границы текущего прохода
-    if (currentPassPoints.length >= 2) {
-      updateTapeAndEdges(currentPassPoints);
       if (leftEdgeCount > 0) {
         gl.bindVertexArray(leftEdgeVAO);
         gl.uniform3f(u_color, 0.0, 0.0, 0.0);
@@ -846,8 +667,6 @@ function drawScene(now) {
         gl.drawArrays(gl.LINE_STRIP, 0, rightEdgeCount);
       }
     }
-
-
 
     // ---- Каретка + линия связи ----
     if (currentIdx >= 0 && currentIdx < numPoints) {
@@ -879,14 +698,12 @@ function drawScene(now) {
       gl.bindVertexArray(lineVAO);
       mvp = glMatrix.mat4.multiply(glMatrix.mat4.create(), vpMatrix, glMatrix.mat4.create());
       gl.uniformMatrix4fv(u_mvpMatrix, false, mvp);
-      gl.uniform1f(u_depthOffset, 0.0);
       gl.uniform3f(u_color, 1.0, 0.5, 0.0);
       gl.drawArrays(gl.LINES, 0, 2);
 
       const markerModel = glMatrix.mat4.translate(glMatrix.mat4.create(), glMatrix.mat4.create(), carriagePos);
       mvp = glMatrix.mat4.multiply(glMatrix.mat4.create(), vpMatrix, markerModel);
       gl.uniformMatrix4fv(u_mvpMatrix, false, mvp);
-      gl.uniform1f(u_depthOffset, 0.0);
       gl.uniform3f(u_color, 0.1, 0.4, 0.9);
       gl.bindVertexArray(markerVAO);
       gl.drawElements(gl.TRIANGLES, markerCount, gl.UNSIGNED_SHORT, 0);
@@ -932,12 +749,6 @@ function setupGUI() {
   gui.add(params, 'tapeWidth', 0.05, 0.5).name('Ширина ленты').onChange(rebuildAll);
   gui.add(params, 'speed', 0.1, 5.0).name('Скорость (об/с)').onChange(rebuildAll);
   gui.add(params, 'pause').name('Пауза');
-  gui.add(params, 'maxLayers', 1, 10, 1).name('Макс. слоёв').onChange(() => {
-    // Принудительно удалить старые слои при уменьшении лимита
-    while (completedLayers.length > params.maxLayers) {
-      completedLayers.shift();
-    }
-  });
   gui.add({ view: 'Изометрия' }, 'view', ['Спереди', 'Сзади', 'Слева', 'Справа', 'Сверху', 'Снизу', 'Изометрия']).name('Проекция').onChange(updateView);
   gui.add({ reset: rebuildAll }, 'reset').name('Сброс анимации');
 }
