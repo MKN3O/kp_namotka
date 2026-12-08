@@ -37,6 +37,8 @@ const params = {
 let animationTime = 0;          // накопленное время анимации (сек), растёт только без паузы
 let lastFrameTime = performance.now();
 let lastCarriageIdx = 0;
+let windingDone = false;        // траектория пройдена до конца, оправка замотана
+let pauseController = null;     // галочка «Пауза» в GUI
 let numPoints = 0;
 
 // Камера
@@ -174,29 +176,104 @@ function buildMandrelGeometry() {
 
 // ==================== ГЕОДЕЗИЧЕСКАЯ ТРАЕКТОРИЯ ====================
 function computeGeodesicPath() {
-  function calcBottom(zStart, zEnd, zc) {
-    let z = zStart;
-    while (Math.abs(z - zEnd) > 10e-5) {
-        const dzPart = Math.min(dz, Math.abs(zEnd - z)); 
-        const r2 = R * R - (z - zc) * (z - zc);
-        if (r2 <= 0) break;
-        const r = Math.sqrt(r2);
-        const rp = -(z - zc) / r;
-        const denom = Math.sqrt(1 - c * c / (r * r));
-        const zStep = back ? -dzPart : dzPart;
-        if (denom < 1e-6 || isNaN(denom)) { z += zStep; continue; }
-        const dthetadz = (c / (r * r)) * Math.sqrt(1 + rp * rp) / denom;
-        theta += dthetadz * dzPart;
-        pathPoints.push({ theta, z, r, takt });
-        z += zStep;
+  // Четверть днища: геодезическая от полюсного отверстия (r = c) до стыка
+  // с цилиндром. Полная система уравнений геодезической по длине дуги s
+  // с интегралом Клеро r²·θ' = c; состояние y = (u, w, θ), u = z − z_c, w = dz/ds:
+  //   u' = w,   w' = −u/r²·(w² + c²/R²),   θ' = c/r²,   r² = R² − u².
+  // Особенности у полюса нет: в точке поворота w просто проходит через 0.
+  // Интегрирование RK4 от полюса (u = −domeH, w = 0) до стыка u = 0.
+  // Возвращает точки {u, r, th}; th – угол поворота от полюса.
+  function integrateDomeQuarter() {
+    const c2R2 = (c * c) / (R * R);
+    const rhs = (u, w) => {
+      const r2 = R * R - u * u;
+      return [w, -u / r2 * (w * w + c2R2), c / r2];
+    };
+    const rk4 = (y, h) => {
+      const k1 = rhs(y[0], y[1]);
+      const k2 = rhs(y[0] + h / 2 * k1[0], y[1] + h / 2 * k1[1]);
+      const k3 = rhs(y[0] + h / 2 * k2[0], y[1] + h / 2 * k2[1]);
+      const k4 = rhs(y[0] + h * k3[0], y[1] + h * k3[1]);
+      return y.map((v, i) => v + h / 6 * (k1[i] + 2 * k2[i] + 2 * k3[i] + k4[i]));
+    };
+    const toPoint = (y) => ({ u: y[0], r: Math.sqrt(R * R - y[0] * y[0]), th: y[2] });
+    // Инвариант единичной скорости: (R²/r²)·w² + c²/r² − 1 = 0
+    let maxDrift = 0;
+    const trackDrift = (y) => {
+      const r2 = R * R - y[0] * y[0];
+      maxDrift = Math.max(maxDrift, Math.abs((R * R * y[1] * y[1] + c * c) / r2 - 1));
+    };
+
+    let y = [-domeH, 0, 0];
+    const quarter = [toPoint(y)];
+    if (domeH < 1e-9) return quarter;   // c = R: днища нет
+    while (true) {
+      let y1 = rk4(y, h);
+      if (y1[0] < 0) { trackDrift(y1); quarter.push(toPoint(y1)); y = y1; continue; }
+      // Стык на этом шаге: укороченный шаг h* так, чтобы u = 0 (метод Ньютона,
+      // начальная оценка h* = −u/w; на стыке w = cos β₀ ≠ 0)
+      let hs = y[1] > 1e-12 ? Math.min(-y[0] / y[1], h) : h;
+      for (let it = 0; it < 8; it++) {
+        y1 = rk4(y, hs);
+        if (Math.abs(y1[0]) < 1e-12) break;
+        hs -= y1[0] / y1[1];
+      }
+      y1[0] = 0;
+      trackDrift(y1);
+      if (hs > 1e-9) quarter.push(toPoint(y1)); else quarter[quarter.length - 1] = toPoint(y1);
+      y = y1;
+      break;
     }
+
+    // Контроль по точному решению: Δθ = π/2, w на стыке = cos β₀
+    const thq = quarter[quarter.length - 1].th;
+    console.log(
+      `RK4 днище (h = ${h}): точек ${quarter.length}, ` +
+      `Δθ = ${thq.toFixed(10)} (π/2 = ${(Math.PI / 2).toFixed(10)}, ошибка ${(thq - Math.PI / 2).toExponential(2)}), ` +
+      `w на стыке = ${y[1].toFixed(10)} (cos β₀ = ${Math.cos(beta0).toFixed(10)}), ` +
+      `дрейф инварианта = ${maxDrift.toExponential(2)}`
+    );
+    return quarter;
   }
+
+  // Проход днища. zc – центр сферы (±L/2), sign: +1 – левое днище (z = zc + u),
+  // −1 – правое (z = zc − u). outward: от полюса к стыку, иначе от стыка к полюсу.
+  // Первая точка прохода не добавляется – она совпадает с концом предыдущего.
+  function domePass(zc, sign, outward) {
+    const N = quarter.length - 1;
+    const theta0 = theta;
+    if (outward) {
+      for (let i = 1; i <= N; i++) {
+        const q = quarter[i];
+        pathPoints.push({ theta: theta0 + q.th, z: zc + sign * q.u, r: q.r, takt });
+      }
+    } else {
+      for (let i = N - 1; i >= 0; i--) {
+        const q = quarter[i];
+        pathPoints.push({ theta: theta0 + thetaQ - q.th, z: zc + sign * q.u, r: q.r, takt });
+      }
+    }
+    theta = theta0 + thetaQ;
+  }
+
+  // Проход цилиндра по замкнутой формуле θ(z) = θ_A + tg β₀ / R · |z − z_A|.
+  // Шаг по z согласован с шагом h по дуге: Δz = h·cos β₀.
+  function cylPass(zA, dir) {
+    const n = Math.max(1, Math.ceil(L / (h * Math.cos(beta0))));
+    const theta0 = theta;
+    for (let k = 1; k <= n; k++) {
+      const dzAbs = L * k / n;
+      pathPoints.push({ theta: theta0 + kCyl * dzAbs, z: zA + dir * dzAbs, r: R, takt });
+    }
+    theta = theta0 + kCyl * L;
+  }
+
   // Доворот оправки на полюсе: каретка стоит, оправка поворачивается на dPhi,
   // лента ложится по полюсной параллели r = c. Точки добавляются, чтобы
   // полоса не соединяла полюс хордой, а θ оставалась монотонной.
   function dwell(zPole, dPhi) {
     if (dPhi <= 0) return;
-    const n = Math.max(1, Math.ceil(dPhi * c / dz));
+    const n = Math.max(1, Math.ceil(dPhi * c / h));
     for (let k = 1; k <= n; k++) {
       pathPoints.push({ theta: theta + dPhi * k / n, z: zPole, r: c, takt });
     }
@@ -208,58 +285,42 @@ function computeGeodesicPath() {
   // dPhiTape – поворот на угловую ширину ленты в конце такта (Δφ_Л, ф. 11).
   function windTakt(dPhiPole, dPhiTape) {
     // прямой ход
-    back = false;
-    calcBottom(zStart, -L / 2, -L / 2);          // левое днище
-    let z = -L / 2;                               // цилиндр
-    while (z < L / 2) {
-      const dzPart = Math.min(dz, L / 2 - z);
-      theta += dthetadzCyl * dzPart;
-      pathPoints.push({ theta, z, r: R, takt });
-      z += dzPart;
-    }
-    calcBottom(L / 2, zEnd, L / 2);               // правое днище
+    domePass(-L / 2, +1, true);                   // левое днище: полюс → стык
+    cylPass(-L / 2, +1);                          // цилиндр слева направо
+    domePass(L / 2, -1, false);                   // правое днище: стык → полюс
     dwell(zEnd, dPhiPole);                        // доворот на правом полюсе
     takt += 1;
 
     // обратный ход
-    back = true;
-    calcBottom(zEnd, L / 2, L / 2);               // правое днище
-    z = L / 2;                                    // цилиндр
-    while (z > -L / 2) {
-      const dzPart = Math.min(dz, z + L / 2);
-      theta += dthetadzCyl * dzPart;
-      pathPoints.push({ theta, z, r: R, takt });
-      z -= dzPart;
-    }
-    calcBottom(-L / 2, zStart, -L / 2);           // левое днище
+    domePass(L / 2, -1, true);                    // правое днище: полюс → стык
+    cylPass(L / 2, -1);                           // цилиндр справа налево
+    domePass(-L / 2, +1, false);                  // левое днище: стык → полюс
     dwell(zStart, dPhiPole + dPhiTape);           // доворот на левом полюсе + Δφ_Л
     takt += 1;
   }
 
   const R = params.R;
   const L = params.L;
-  const rn = params.rn;
-  const domeH = Math.sqrt(R * R - rn * rn);
-  const zStart = -L / 2 - domeH; // начальная точка намотки по z, L - длина цилиндра, domeH -
-                                 // - высота полусферы (учтён вырез)
-  const zEnd = L / 2 + domeH;    // конечная точка
-  const c = params.rn;
-  const dz = 0.01;
+  const c = params.rn;           // радиус полюсного отверстия = константа Клеро
+  const domeH = Math.sqrt(R * R - c * c);
+  const zStart = -L / 2 - domeH; // начальная точка намотки (левый полюс)
+  const zEnd = L / 2 + domeH;    // правый полюс
+  const h = 0.01;                // шаг по длине дуги
   const twoPi = 2 * Math.PI;
-  let takt = 30;
-
-  let theta = 0;
-  let back = false;
   const beta0 = Math.asin(c / R);
-  const dthetadzCyl = Math.tan(beta0) / R;
+  const kCyl = Math.tan(beta0) / R;
+
+  let takt = 15;
+  let theta = 0;
+
+  const quarter = integrateDomeQuarter();
+  const thetaQ = quarter[quarter.length - 1].th;   // ≈ π/2
 
   // ---- Расчёт параметров намотки по методичке Ивченко ----
-  // (8) расчётный угол поворота оправки за такт φ_ТР = φ_Ц + 2φ_ДН.
-  // Берётся по той же численной траектории, что и рисуется, чтобы
-  // погрешность интегрирования на днищах не нарушала укладку встык.
-  pathPoints = [];
-  windTakt(0, 0);
-  const phiTR = theta;
+  // (8) расчётный угол поворота оправки за такт φ_ТР = φ_Ц + 2φ_ДН:
+  // два прохода цилиндра и четыре четверти днищ. Θq берётся из той же
+  // численной траектории, что и рисуется.
+  const phiTR = 2 * kCyl * L + 4 * thetaQ;
 
   // (9) расчётный угловой шаг φ_Р – остаток от целых оборотов
   const phiP = phiTR - twoPi * Math.floor(phiTR / twoPi);
@@ -311,9 +372,7 @@ function computeGeodesicPath() {
   const T = step.k * m;                   // = 2π / Δφ_Л' (точно, без округления)
 
   // ---- Построение траектории слоя ----
-  pathPoints = [];
-  theta = 0;
-  takt = 15;
+  pathPoints = [{ theta: 0, z: zStart, r: c, takt }];
   for (let i = 0; i < T; i++) {
     windTakt(dPhiPole, dPhiTape);
   }
@@ -556,16 +615,28 @@ function setupLineBuffer() {
   gl.bindVertexArray(null);
 }
 
-// пересоздаёт оправку, траекторию и сбрасывает все данные о слоях и проходах
+// Ставит/снимает паузу и обновляет галочку в GUI
+function setPause(value) {
+  params.pause = value;
+  if (pauseController) pauseController.updateDisplay();
+}
+
+// Возвращает намотку в начало: чистая оправка, каретка на левом полюсе, пауза
+function resetAnimation() {
+  currentPassPoints = [];
+  lastCarriageIdx = 0;
+  animationTime = 0;
+  windingDone = false;
+  lastFrameTime = performance.now();
+  setPause(true);
+}
+
+// пересоздаёт оправку и траекторию и возвращает намотку в начало
 function rebuildAll() {
   buildMandrelGeometry();
   setupMandrelBuffers();
   computeGeodesicPath();
-  currentPassPoints = [];
-  lastCarriageIdx = 0;
-  animationTime = 0;
-  lastFrameTime = performance.now();
-  params.pause = true;
+  resetAnimation();
 }
 
 function updateView(view) {
@@ -608,18 +679,27 @@ function drawScene(now) {
   const viewMatrix = glMatrix.mat4.lookAt(glMatrix.mat4.create(), camPos, cameraTarget, [0, 1, 0]);
   const vpMatrix = glMatrix.mat4.multiply(glMatrix.mat4.create(), projMatrix, viewMatrix);
 
-  // Синхронизация: оправка вращается с постоянной ω, за время tCycle от начала
-  // цикла она повернулась на ω·tCycle. Точка касания – точка траектории с
-  // θ = θ0 + ω·tCycle. Поворот оправки на -θ_касания переводит эту точку в
+  // Синхронизация: оправка вращается с постоянной ω, за время t от начала
+  // намотки она повернулась на ω·t. Точка касания – точка траектории с
+  // θ = θ0 + ω·t. Поворот оправки на -θ_касания переводит эту точку в
   // направление на каретку (угол 0, ось +X).
   const pathReady = numPoints > 1 && omega > 0.001;
   let targetTheta = 0;
   if (pathReady) {
     const theta0 = pathPoints[0].theta;
     const thetaSpan = pathPoints[numPoints - 1].theta - theta0;
-    const cycleTime = thetaSpan / omega;
-    const tCycle = animationTime % cycleTime;
-    targetTheta = theta0 + omega * tCycle;
+    const windingTime = thetaSpan / omega;   // время намотки всей траектории
+    // Конец траектории: время фиксируется на windingTime, ставится пауза,
+    // намотанная лента остаётся на оправке
+    if (animationTime >= windingTime) {
+      animationTime = windingTime;
+      if (!windingDone) {
+        windingDone = true;
+        setPause(true);
+      }
+    }
+    // в конце берётся точный последний угол, чтобы уложилась последняя точка
+    targetTheta = animationTime >= windingTime ? theta0 + thetaSpan : theta0 + omega * animationTime;
   }
   const mandrelAngle = pathReady ? -targetTheta : -omega * animationTime;
   const modelMatrix = glMatrix.mat4.rotateZ(glMatrix.mat4.create(), glMatrix.mat4.create(), mandrelAngle);
@@ -638,12 +718,6 @@ function drawScene(now) {
     const pathPos = findPathPosition(targetTheta);
     const currentIdx = pathPos.idx;
 
-    // Начался новый цикл (θ вернулась к началу траектории) – лента
-    // укладывается заново, иначе точки копились бы бесконечно
-    if (currentIdx < lastCarriageIdx) {
-      currentPassPoints = [];
-      lastCarriageIdx = -1;
-    }
     // Добавление новых точек в текущий проход
     for (let i = lastCarriageIdx + 1; i <= currentIdx; i++) {
       currentPassPoints.push(forwardWorld(i));
@@ -748,9 +822,15 @@ function setupGUI() {
   gui.add(params, 'rn', 0.1, 1.5).name('r полюс.отв.').onChange(rebuildAll);
   gui.add(params, 'tapeWidth', 0.05, 0.5).name('Ширина ленты').onChange(rebuildAll);
   gui.add(params, 'speed', 0.1, 5.0).name('Скорость (об/с)').onChange(rebuildAll);
-  gui.add(params, 'pause').name('Пауза');
+  pauseController = gui.add(params, 'pause').name('Пауза').onChange((paused) => {
+    // Снятие паузы после окончания намотки запускает её заново
+    if (!paused && windingDone) {
+      resetAnimation();
+      setPause(false);
+    }
+  });
   gui.add({ view: 'Изометрия' }, 'view', ['Спереди', 'Сзади', 'Слева', 'Справа', 'Сверху', 'Снизу', 'Изометрия']).name('Проекция').onChange(updateView);
-  gui.add({ reset: rebuildAll }, 'reset').name('Сброс анимации');
+  gui.add({ reset: resetAnimation }, 'reset').name('Сброс анимации');
 }
 
 
