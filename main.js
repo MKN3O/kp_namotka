@@ -5,19 +5,25 @@
 // ==================== ГЛОБАЛЬНЫЕ ПЕРЕМЕННЫЕ ====================
 let canvas, gl, program;
 let u_mvpMatrix, u_color;
+// Освещение по Фонгу
+let u_modelMatrix, u_lighting, u_lightDir, u_eyePos, u_specular, u_shininess;
+// Направление НА источник света в мировых координатах: свет неподвижен,
+// оправка вращается под ним
+const LIGHT_DIR = [0.3, 0.8, 0.5];
 
 // Геометрия оправки
-let mandrelVertices, mandrelIndices;
+let mandrelVertices, mandrelNormals, mandrelIndices;
 let pathPoints = [];
 
 // Точки ленты, уложенной с начала текущего цикла
 let currentPassPoints = [];
 
 // Буферы
-let mandrelVAO, mandrelVBO, mandrelIBO;
+let mandrelVAO, mandrelVBO, mandrelNBO, mandrelIBO;
 let tapeVAO, tapeVBO;
-// Вершина ленты: x, y, z, сдвиг глубины, координата поперёк ленты (−1…+1)
-const TAPE_FLOATS = 5;
+// Вершина ленты: x, y, z, сдвиг глубины, координата поперёк ленты (−1…+1),
+// нормаль nx, ny, nz
+const TAPE_FLOATS = 8;
 let markerVAO, markerCount;
 let lineVAO, lineVBO;
 const MAX_TRACE_POINTS = 400000;
@@ -92,6 +98,13 @@ async function initWebGL() {
   gl.useProgram(program);
   u_mvpMatrix = gl.getUniformLocation(program, 'u_mvpMatrix');
   u_color = gl.getUniformLocation(program, 'u_Color');
+  u_modelMatrix = gl.getUniformLocation(program, 'u_modelMatrix');
+  u_lighting = gl.getUniformLocation(program, 'u_lighting');
+  u_lightDir = gl.getUniformLocation(program, 'u_lightDir');
+  u_eyePos = gl.getUniformLocation(program, 'u_eyePos');
+  u_specular = gl.getUniformLocation(program, 'u_specular');
+  u_shininess = gl.getUniformLocation(program, 'u_shininess');
+  gl.uniform3fv(u_lightDir, LIGHT_DIR);
 
   gl.enable(gl.DEPTH_TEST);
   gl.clearColor(0.95, 0.95, 0.95, 1.0);
@@ -114,12 +127,18 @@ function buildMandrelGeometry() {
   const stepsDome = 15; // количество шагов по днищу оправки
 
   const verts = [];
+  const norms = [];
   const idxs = [];
 
-  function addRing(z, r) {  // кольцо вершин оправки
+  // кольцо вершин оправки; zc – центр сферы днища (для цилиндра null).
+  // Нормаль: на днище – от центра сферы, на цилиндре – радиальная.
+  function addRing(z, r, zc) {
     for (let i = 0; i < stepsAng; i++) {
       const angle = (i / stepsAng) * Math.PI * 2;
-      verts.push(r * Math.cos(angle), r * Math.sin(angle), z);
+      const x = r * Math.cos(angle), y = r * Math.sin(angle);
+      verts.push(x, y, z);
+      if (zc === null) norms.push(Math.cos(angle), Math.sin(angle), 0);
+      else norms.push(x / R, y / R, (z - zc) / R);
     }
   }
 
@@ -128,7 +147,7 @@ function buildMandrelGeometry() {
     const t = j / stepsDome;
     const z = zLeftStart + t * domeH;
     const r = Math.sqrt(R * R - (z - zCylStart) * (z - zCylStart));
-    addRing(z, r);
+    addRing(z, r, zCylStart);
   }
   const leftBase = 0;
   const leftRings = stepsDome + 1;
@@ -138,7 +157,7 @@ function buildMandrelGeometry() {
   for (let j = 0; j <= stepsCyl; j++) {
     const t = j / stepsCyl;
     const z = zCylStart + t * (zCylEnd - zCylStart);
-    addRing(z, R);
+    addRing(z, R, null);
   }
   const cylRings = stepsCyl + 1;
 
@@ -148,7 +167,7 @@ function buildMandrelGeometry() {
     const t = j / stepsDome;
     const z = zCylEnd + t * domeH;
     const r = Math.sqrt(R * R - (z - zCylEnd) * (z - zCylEnd));
-    addRing(z, r);
+    addRing(z, r, zCylEnd);
   }
   const rightRings = stepsDome + 1;
 
@@ -170,6 +189,7 @@ function buildMandrelGeometry() {
   addQuads(rightBase, rightRings);
 
   mandrelVertices = new Float32Array(verts);
+  mandrelNormals = new Float32Array(norms);
   mandrelIndices = new Uint16Array(idxs);
 }
 
@@ -467,7 +487,8 @@ function updateTape(points) {
     } else {
       // бинормаль не определена: вырожденная пара вершин. Шаг массива
       // сохраняется – TAPE_FLOATS float на вершину
-      verts.push(P[0], P[1], P[2], offset, 1, P[0], P[1], P[2], offset, -1);
+      verts.push(P[0], P[1], P[2], offset, 1, nx, ny, nz,
+                 P[0], P[1], P[2], offset, -1, nx, ny, nz);
       continue;
     }
     const leftX = P[0] - halfW * bx;
@@ -479,7 +500,12 @@ function updateTape(points) {
     // Порядок в полосе: правая, затем левая вершина. Тогда треугольник
     // (R_i, L_i, R_{i+1}) имеет нормаль (L-R)x(R_{i+1}-R) ~ -b x t = +n,
     // т.е. лицевая сторона ленты смотрит наружу от оправки
-    verts.push(rightX, rightY, rightZ, offset, 1, leftX, leftY, leftZ, offset, -1);
+    // Нормаль берётся в самой точке кромки: лента огибает оправку, и
+    // освещение поперёк ленты меняется вместе с поверхностью
+    const nR = normalFromWorld(rightX, rightY, rightZ);
+    const nL = normalFromWorld(leftX, leftY, leftZ);
+    verts.push(rightX, rightY, rightZ, offset, 1, nR[0], nR[1], nR[2],
+               leftX, leftY, leftZ, offset, -1, nL[0], nL[1], nL[2]);
   }
 
   // Обновление полосы
@@ -491,6 +517,7 @@ function updateTape(points) {
 function setupMandrelBuffers() {
   if (mandrelVAO) gl.deleteVertexArray(mandrelVAO);
   if (mandrelVBO) gl.deleteBuffer(mandrelVBO);
+  if (mandrelNBO) gl.deleteBuffer(mandrelNBO);
   if (mandrelIBO) gl.deleteBuffer(mandrelIBO);
   mandrelVAO = gl.createVertexArray();
   gl.bindVertexArray(mandrelVAO);
@@ -500,6 +527,12 @@ function setupMandrelBuffers() {
   gl.bufferData(gl.ARRAY_BUFFER, mandrelVertices, gl.STATIC_DRAW);
   gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
   gl.enableVertexAttribArray(0);
+
+  mandrelNBO = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, mandrelNBO);
+  gl.bufferData(gl.ARRAY_BUFFER, mandrelNormals, gl.STATIC_DRAW);
+  gl.vertexAttribPointer(3, 3, gl.FLOAT, false, 0, 0);
+  gl.enableVertexAttribArray(3);
 
   mandrelIBO = gl.createBuffer();
   gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, mandrelIBO);
@@ -519,9 +552,11 @@ function setupTapeBuffer() {
   gl.vertexAttribPointer(0, 3, gl.FLOAT, false, stride, 0);
   gl.vertexAttribPointer(1, 1, gl.FLOAT, false, stride, 3 * 4); // атрибут смещения по Z
   gl.vertexAttribPointer(2, 1, gl.FLOAT, false, stride, 4 * 4); // координата поперёк ленты
+  gl.vertexAttribPointer(3, 3, gl.FLOAT, false, stride, 5 * 4); // нормаль
   gl.enableVertexAttribArray(0);
   gl.enableVertexAttribArray(1);
   gl.enableVertexAttribArray(2);
+  gl.enableVertexAttribArray(3);
   gl.bindVertexArray(null);
 }
 
@@ -556,6 +591,12 @@ function buildMarkerGeometry() { // создание геометрии каре
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.STATIC_DRAW);
   gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 0, 0);
   gl.enableVertexAttribArray(0);
+  // нормаль сферы с центром в начале координат – её точка, делённая на радиус
+  const nbo = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, nbo);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts.map(v => v / radius)), gl.STATIC_DRAW);
+  gl.vertexAttribPointer(3, 3, gl.FLOAT, false, 0, 0);
+  gl.enableVertexAttribArray(3);
   const ibo = gl.createBuffer();
   gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
   gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(idxs), gl.STATIC_DRAW);
@@ -664,10 +705,16 @@ function drawScene(now) {
   const mandrelAngle = pathReady ? -targetTheta : -omega * animationTime;
   const modelMatrix = glMatrix.mat4.rotateZ(glMatrix.mat4.create(), glMatrix.mat4.create(), mandrelAngle);
 
+  gl.uniform3fv(u_eyePos, camPos);
+  gl.uniform1f(u_lighting, 1.0);
+
   // отрисовка оправки 
   let mvp = glMatrix.mat4.multiply(glMatrix.mat4.create(), vpMatrix, modelMatrix);
   gl.uniformMatrix4fv(u_mvpMatrix, false, mvp);
+  gl.uniformMatrix4fv(u_modelMatrix, false, modelMatrix);
   gl.uniform3f(u_color, 0.75, 0.75, 0.75);
+  gl.uniform1f(u_specular, 0.5);     // металлическая оправка: заметный узкий блик
+  gl.uniform1f(u_shininess, 48.0);
   gl.bindVertexArray(mandrelVAO);
   gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, mandrelIBO);
   gl.drawElements(gl.TRIANGLES, mandrelIndices.length, gl.UNSIGNED_SHORT, 0);
@@ -689,6 +736,8 @@ function drawScene(now) {
       updateTape(currentPassPoints);
       gl.bindVertexArray(tapeVAO);
       gl.uniform3f(u_color, 0.9, 0.2, 0.1);
+      gl.uniform1f(u_specular, 0.3);   // пропитанная лента: слабее и шире блик
+      gl.uniform1f(u_shininess, 24.0);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, currentPassPoints.length * 2);
     }
 
@@ -723,12 +772,17 @@ function drawScene(now) {
       mvp = glMatrix.mat4.multiply(glMatrix.mat4.create(), vpMatrix, glMatrix.mat4.create());
       gl.uniformMatrix4fv(u_mvpMatrix, false, mvp);
       gl.uniform3f(u_color, 1.0, 0.5, 0.0);
+      gl.uniform1f(u_lighting, 0.0);   // у линии нити нет нормали – плоский цвет
       gl.drawArrays(gl.LINES, 0, 2);
+      gl.uniform1f(u_lighting, 1.0);
 
       const markerModel = glMatrix.mat4.translate(glMatrix.mat4.create(), glMatrix.mat4.create(), carriagePos);
       mvp = glMatrix.mat4.multiply(glMatrix.mat4.create(), vpMatrix, markerModel);
       gl.uniformMatrix4fv(u_mvpMatrix, false, mvp);
+      gl.uniformMatrix4fv(u_modelMatrix, false, markerModel);
       gl.uniform3f(u_color, 0.1, 0.4, 0.9);
+      gl.uniform1f(u_specular, 0.6);
+      gl.uniform1f(u_shininess, 64.0);
       gl.bindVertexArray(markerVAO);
       gl.drawElements(gl.TRIANGLES, markerCount, gl.UNSIGNED_SHORT, 0);
     }
