@@ -16,8 +16,8 @@ let currentPassPoints = [];
 // Буферы
 let mandrelVAO, mandrelVBO, mandrelIBO;
 let tapeVAO, tapeVBO;
-let leftEdgeVAO, leftEdgeVBO, leftEdgeCount = 0;
-let rightEdgeVAO, rightEdgeVBO, rightEdgeCount = 0;
+// Вершина ленты: x, y, z, сдвиг глубины, координата поперёк ленты (−1…+1)
+const TAPE_FLOATS = 5;
 let markerVAO, markerCount;
 let lineVAO, lineVBO;
 const MAX_TRACE_POINTS = 400000;
@@ -423,16 +423,13 @@ function normalFromWorld(x, y, z) {  // нормаль к оправке
   return [x/r, y/r, 0];
 }
 
-function updateTapeAndEdges(points) {
-  if (points.length < 2) {
-    leftEdgeCount = 0;
-    rightEdgeCount = 0;
-    return;
-  }
+// Строит полосу ленты. Кромки отдельно не строятся: каждой вершине передаётся
+// координата поперёк ленты (+1 – правый край, −1 – левый), и чёрная кромка
+// с градиентом рисуются во фрагментном шейдере.
+function updateTape(points) {
+  if (points.length < 2) return;
   const halfW = params.tapeWidth * 0.5;
   const verts = [];
-  const leftLine = [];
-  const rightLine = [];
 
   // Предыдущая корректная касательная и бинормаль – используются, если в
   // текущей точке их нельзя вычислить (совпадающие точки, t || n)
@@ -469,10 +466,8 @@ function updateTapeAndEdges(points) {
       [bx, by, bz] = prevB;
     } else {
       // бинормаль не определена: вырожденная пара вершин. Шаг массива
-      // сохраняется – 4 float на вершину (x, y, z, offset)
-      verts.push(P[0], P[1], P[2], offset, P[0], P[1], P[2], offset);
-      leftLine.push(P[0], P[1], P[2], offset);
-      rightLine.push(P[0], P[1], P[2], offset);
+      // сохраняется – TAPE_FLOATS float на вершину
+      verts.push(P[0], P[1], P[2], offset, 1, P[0], P[1], P[2], offset, -1);
       continue;
     }
     const leftX = P[0] - halfW * bx;
@@ -484,24 +479,12 @@ function updateTapeAndEdges(points) {
     // Порядок в полосе: правая, затем левая вершина. Тогда треугольник
     // (R_i, L_i, R_{i+1}) имеет нормаль (L-R)x(R_{i+1}-R) ~ -b x t = +n,
     // т.е. лицевая сторона ленты смотрит наружу от оправки
-    verts.push(rightX, rightY, rightZ, offset, leftX, leftY, leftZ, offset);
-    leftLine.push(leftX, leftY, leftZ, offset);
-    rightLine.push(rightX, rightY, rightZ, offset);
+    verts.push(rightX, rightY, rightZ, offset, 1, leftX, leftY, leftZ, offset, -1);
   }
 
   // Обновление полосы
   gl.bindBuffer(gl.ARRAY_BUFFER, tapeVBO);
   gl.bufferSubData(gl.ARRAY_BUFFER, 0, new Float32Array(verts));
-
-  // Левый край
-  gl.bindBuffer(gl.ARRAY_BUFFER, leftEdgeVBO);
-  gl.bufferSubData(gl.ARRAY_BUFFER, 0, new Float32Array(leftLine));
-  leftEdgeCount = leftLine.length / 4;
-
-  // Правый край
-  gl.bindBuffer(gl.ARRAY_BUFFER, rightEdgeVBO);
-  gl.bufferSubData(gl.ARRAY_BUFFER, 0, new Float32Array(rightLine));
-  rightEdgeCount = rightLine.length / 4;
 }
 
 // ==================== БУФЕРЫ ====================
@@ -531,37 +514,14 @@ function setupTapeBuffer() {
 
   tapeVBO = gl.createBuffer();
   gl.bindBuffer(gl.ARRAY_BUFFER, tapeVBO);
-  gl.bufferData(gl.ARRAY_BUFFER, MAX_TRACE_POINTS * 2 * 4 * 4, gl.DYNAMIC_DRAW);
-  gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 4 * 4, 0);
-  gl.vertexAttribPointer(1, 1, gl.FLOAT, false, 4 * 4, 3 * 4); // атрибут смещения по Z
+  const stride = TAPE_FLOATS * 4;
+  gl.bufferData(gl.ARRAY_BUFFER, MAX_TRACE_POINTS * 2 * stride, gl.DYNAMIC_DRAW);
+  gl.vertexAttribPointer(0, 3, gl.FLOAT, false, stride, 0);
+  gl.vertexAttribPointer(1, 1, gl.FLOAT, false, stride, 3 * 4); // атрибут смещения по Z
+  gl.vertexAttribPointer(2, 1, gl.FLOAT, false, stride, 4 * 4); // координата поперёк ленты
   gl.enableVertexAttribArray(0);
   gl.enableVertexAttribArray(1);
-  gl.bindVertexArray(null);
-}
-
-function setupEdgeBuffers() {
-  if (leftEdgeVAO) gl.deleteVertexArray(leftEdgeVAO);
-  leftEdgeVAO = gl.createVertexArray();
-  gl.bindVertexArray(leftEdgeVAO);
-  leftEdgeVBO = gl.createBuffer();
-  gl.bindBuffer(gl.ARRAY_BUFFER, leftEdgeVBO);
-  gl.bufferData(gl.ARRAY_BUFFER, MAX_TRACE_POINTS * 4 * 4, gl.DYNAMIC_DRAW);
-  gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 4*4, 0);
-  gl.vertexAttribPointer(1, 1, gl.FLOAT, false, 4*4, 3*4);
-  gl.enableVertexAttribArray(0);
-  gl.enableVertexAttribArray(1);
-  gl.bindVertexArray(null);
-
-  if (rightEdgeVAO) gl.deleteVertexArray(rightEdgeVAO);
-  rightEdgeVAO = gl.createVertexArray();
-  gl.bindVertexArray(rightEdgeVAO);
-  rightEdgeVBO = gl.createBuffer();
-  gl.bindBuffer(gl.ARRAY_BUFFER, rightEdgeVBO);
-  gl.bufferData(gl.ARRAY_BUFFER, MAX_TRACE_POINTS * 4 * 4, gl.DYNAMIC_DRAW);
-  gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 4*4, 0);
-  gl.vertexAttribPointer(1, 1, gl.FLOAT, false, 4*4, 3*4);
-  gl.enableVertexAttribArray(0);
-  gl.enableVertexAttribArray(1);
+  gl.enableVertexAttribArray(2);
   gl.bindVertexArray(null);
 }
 
@@ -726,20 +686,10 @@ function drawScene(now) {
 
     // Лента текущего прохода и её кромки
     if (currentPassPoints.length >= 2) {
-      updateTapeAndEdges(currentPassPoints);
+      updateTape(currentPassPoints);
       gl.bindVertexArray(tapeVAO);
       gl.uniform3f(u_color, 0.9, 0.2, 0.1);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, currentPassPoints.length * 2);
-      if (leftEdgeCount > 0) {
-        gl.bindVertexArray(leftEdgeVAO);
-        gl.uniform3f(u_color, 0.0, 0.0, 0.0);
-        gl.drawArrays(gl.LINE_STRIP, 0, leftEdgeCount);
-      }
-      if (rightEdgeCount > 0) {
-        gl.bindVertexArray(rightEdgeVAO);
-        gl.uniform3f(u_color, 0.0, 0.0, 0.0);
-        gl.drawArrays(gl.LINE_STRIP, 0, rightEdgeCount);
-      }
     }
 
     // ---- Каретка + линия связи ----
@@ -838,7 +788,9 @@ window.onload = async () => {
   if (!(await initWebGL())) return;
   rebuildAll();
   setupTapeBuffer();
-  setupEdgeBuffers();
+  // Для оправки, каретки и нити атрибут 2 не подключён и берётся общее
+  // значение 0 – середина ленты: ни кромки, ни градиента.
+  gl.vertexAttrib1f(2, 0.0);
   buildMarkerGeometry();
   setupLineBuffer();
   setupMouseControls();
